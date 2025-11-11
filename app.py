@@ -9,6 +9,7 @@ from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, Tabl
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.units import inch
+from reportlab.lib import colors
 import streamlit as st
 import streamlit.components.v1 as components
 from datetime import timedelta, date
@@ -92,11 +93,29 @@ def build_pdf_bytes(trans_df, recurring_df, price_inc_df, dupes_df):
     else:
         story.append(Paragraph("• No immediate issues detected.", styles["Normal"]))
 
+    footer_text = Paragraph(
+        "Created with the Smart Solo Money™ Subscription & Expense Audit Tool.<br/>"
+        "Visit <a href='https://projectimproveme.com'>projectimproveme.com</a> for more tools.", styles["Normal"])
+
+    story.append(Spacer(1, 0.5 * inch))
+    story.append(footer_text)
+    
     doc.build(story)
     pdf_bytes = buf.getvalue()
     buf.close()
     return pdf_bytes
 
+
+
+# Example table style
+table_style = [
+    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f4c5c")),
+    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+    ("FONTSIZE", (0, 0), (-1, 0), 10),
+    ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+    ("GRID", (0, 0), (-1, -1), 0.25, colors.grey),
+]
 # ---------- Merchant cleaning ----------
 NOISE_WORDS = {"inc", "llc", "co", "company", "corp", "ltd", "subscription", "member", "membership", "services", "service", "online"}
 def clean_merchant(text: str) -> str:
