@@ -13,6 +13,8 @@ from reportlab.lib import colors
 import streamlit as st
 import streamlit.components.v1 as components
 from datetime import timedelta, date
+import requests
+from reportlab.lib.utils import ImageReader
 
 # ---------- Helpers for downloads ----------
 def to_csv_bytes(df):
@@ -29,78 +31,203 @@ def df_to_table_data(df, max_rows=20):
     # Convert to list-of-lists with header row
     return [list(df.columns)] + df.astype(str).values.tolist()
 
-def build_pdf_bytes(trans_df, recurring_df, price_inc_df, dupes_df):
+def build_pdf_bytes(trans_df, recurring_df, price_inc_df, dupes_df,
+                    brand_name="Project: Improve Me · Smart Solo Money",
+                    logo_url="https://projectimproveme.com/wp-content/uploads/2025/08/Smart-Solo-Money-1-e1755393380895.png"):
+    """
+    Builds a branded, multi-section PDF with wrapped cells, alternating rows,
+    and friendly 'no issues' messages.
+    """
+    # ---------- styling helpers ----------
+    BRAND = colors.HexColor("#0f4c5c")      # deep teal
+    ACCENT_BG = colors.HexColor("#f3fbf9")  # soft mint band
+    BORDER = colors.HexColor("#e2efe9")
+
     buf = io.BytesIO()
     doc = SimpleDocTemplate(
         buf, pagesize=LETTER,
-        leftMargin=0.75*inch, rightMargin=0.75*inch,
-        topMargin=0.75*inch, bottomMargin=0.75*inch
+        leftMargin=0.6*inch, rightMargin=0.6*inch,
+        topMargin=1.5*inch, bottomMargin=0.8*inch,
+        title="Subscription & Expense Audit — Summary Report"
     )
     styles = getSampleStyleSheet()
+    styles["Normal"].fontSize = 9
+    styles["Normal"].leading = 12
+    styles["BodyText"].fontSize = 9
+    styles["Title"].fontSize = 16
+
+    # Header / footer
+    def _fetch_logo(url):
+        try:
+            r = requests.get(url, timeout=5)
+            r.raise_for_status()
+            return ImageReader(io.BytesIO(r.content))
+        except Exception:
+            return None
+
+    _logo = _fetch_logo(logo_url) if logo_url else None
+
+    def on_page(canvas, _doc):
+        # Header band
+        canvas.saveState()
+        canvas.setFillColor(ACCENT_BG)
+        canvas.rect(_doc.leftMargin-10, _doc.height + _doc.topMargin - 18, 
+                    _doc.width + 20, 22, stroke=0, fill=1)
+        # Brand text
+        canvas.setFillColor(BRAND)
+        canvas.setFont("Helvetica-Bold", 10)
+        canvas.drawString(_doc.leftMargin, _doc.height + _doc.topMargin - 4, 
+                          "Subscription & Expense Audit — Summary Report")
+        # Optional logo (right side)
+        if _logo:
+            lw, lh = 90, 24
+            x = _doc.leftMargin + _doc.width - lw
+            y = _doc.height + _doc.topMargin - 20
+            canvas.drawImage(_logo, x, y, lw, lh, preserveAspectRatio=True, mask="auto")
+
+        # Footer
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.grey)
+        canvas.drawString(_doc.leftMargin, 16, brand_name)
+        canvas.drawRightString(_doc.leftMargin + _doc.width, 16, f"Page {_doc.page}")
+        canvas.restoreState()
+
+    # ---------- table helpers ----------
+    def _para(text, style=styles["Normal"]):
+        # Safe Paragraph for table cells (wrap long strings)
+        return Paragraph(str(text).replace("&", "&amp;"), style)
+
+    def _dataframe_to_table(df, col_widths=None, wrap_cols=None):
+        if df is None or getattr(df, "empty", False):
+            return None
+
+        wrap_cols = wrap_cols or []
+        data = [[_para(f"<b>{h}</b>") for h in df.columns]]
+
+        for _, row in df.iterrows():
+            r = []
+            for c in df.columns:
+                val = row[c]
+                if c in wrap_cols:
+                    r.append(_para(val))
+                else:
+                    r.append(str(val))
+            data.append(r)
+
+        tbl = Table(data, colWidths=col_widths, repeatRows=1)
+        tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0,0), (-1,0), ACCENT_BG),
+            ("TEXTCOLOR", (0,0), (-1,0), BRAND),
+            ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
+            ("FONTSIZE", (0,0), (-1,0), 9),
+            ("GRID", (0,0), (-1,-1), 0.25, colors.black),
+            ("ALIGN", (0,0), (-1,-1), "LEFT"),
+            ("VALIGN", (0,0), (-1,-1), "TOP"),
+            ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.whitesmoke, colors.white]),
+        ]))
+        return tbl
+
+    # ---------- story build ----------
     story = []
 
-    # Title
-    story.append(Paragraph("Subscription & Expense Audit — Summary Report", styles["Title"]))
-    story.append(Paragraph("Your file is processed in-session and not stored.", styles["Normal"]))
-    story.append(Spacer(1, 0.15*inch))
+    # Cover block / quick metrics band
+    story.append(Spacer(1, 6))
+    story.append(Paragraph("Smart Solo Money — Subscription & Expense Audit", styles["Title"]))
+    #story.append(Paragraph("Private. Simple. Built for real life.", styles["Normal"]))
+    story.append(Spacer(1, 6))
 
-    # Quick metrics
+    # Metrics from transactions
     try:
-        earliest = str(trans_df["date"].dropna().min()) if trans_df is not None and "date" in trans_df else "—"
-        latest = str(trans_df["date"].dropna().max()) if trans_df is not None and "date" in trans_df else "—"
-        debits = int((trans_df["amount"] < 0).sum()) if trans_df is not None and "amount" in trans_df else 0
-        story.append(Paragraph(f"Rows: {len(trans_df) if trans_df is not None else 0:,}", styles["Normal"]))
-        story.append(Paragraph(f"Date Range: {earliest} to {latest}", styles["Normal"]))
-        story.append(Paragraph(f"Payments (money out): {debits:,}", styles["Normal"]))
+        if trans_df is not None and not trans_df.empty:
+            earliest = str(trans_df["date"].dropna().min()) if "date" in trans_df else "—"
+            latest   = str(trans_df["date"].dropna().max()) if "date" in trans_df else "—"
+            debits   = int((trans_df["amount"] < 0).sum()) if "amount" in trans_df else 0
+            rows     = len(trans_df)
+        else:
+            earliest = latest = "—"
+            debits = rows = 0
     except Exception:
-        pass
-    story.append(Spacer(1, 0.2*inch))
+        earliest = latest = "—"; debits = rows = 0
 
-    # Section helper
-    def add_section(title, df):
+    metrics = [
+        ["Rows scanned", f"{rows:,}"],
+        ["Date range", f"{earliest} → {latest}"],
+        ["Payments (money out)", f"{debits:,}"],
+    ]
+    m = Table(metrics, colWidths=[2.2*inch, 4.1*inch])
+    m.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,-1), colors.whitesmoke),
+        ("LINEBELOW", (0,0), (-1,-1), 0.25, BORDER),
+        ("LEFTPADDING", (0,0), (-1,-1), 6),
+        ("RIGHTPADDING", (0,0), (-1,-1), 6),
+        ("FONTSIZE", (0,0), (-1,-1), 9),
+    ]))
+    story.append(m)
+    story.append(Spacer(1, 10))
+
+    # --- Sections ----
+    def add_section(title, df, empty_message, widths, wrap_cols=None):
         story.append(Paragraph(title, styles["Heading2"]))
-        table_data = df_to_table_data(df)
-        t = Table(table_data, repeatRows=1)
-        t.setStyle(TableStyle([
-            ("FONTNAME", (0,0), (-1,0), "Helvetica-Bold"),
-            ("FONTSIZE", (0,0), (-1,-1), 9),
-            ("LINEABOVE", (0,0), (-1,0), 1, "black"),
-            ("LINEBELOW", (0,0), (-1,0), 1, "black"),
-            ("GRID", (0,0), (-1,-1), 0.25, "black"),
-            ("ALIGN", (0,0), (-1,-1), "LEFT"),
-        ]))
-        story.append(t)
-        story.append(Spacer(1, 0.25*inch))
+        if df is None or df.empty:
+            story.append(Paragraph(f"• {empty_message}", styles["Normal"]))
+            story.append(Spacer(1, 10))
+            return
+        # Ensure strings for display + minor formatting
+        df_disp = df.copy()
+        if "amount" in df_disp.columns:
+            df_disp["amount"] = pd.to_numeric(df_disp["amount"], errors="coerce").round(2)
+        if "last_amount" in df_disp.columns:
+            df_disp["last_amount"] = pd.to_numeric(df_disp["last_amount"], errors="coerce").round(2)
+        if "typical_amount" in df_disp.columns:
+            df_disp["typical_amount"] = pd.to_numeric(df_disp["typical_amount"], errors="coerce").round(2)
 
-    # Sections
-    add_section("Regular payments or subscriptions", recurring_df)
-    add_section("Possible price increases", price_inc_df)
-    add_section("Possible repeated charges", dupes_df)
+        tbl = _dataframe_to_table(df_disp, col_widths=widths, wrap_cols=wrap_cols)
+        if tbl:
+            story.append(tbl)
+        story.append(Spacer(1, 12))
 
-    # Quick Wins (based on tables present)
-    suggestions = []
-    if recurring_df is not None and not recurring_df.empty:
-        suggestions.append("Review regular payments and cancel any you no longer use.")
-    if price_inc_df is not None and not price_inc_df.empty:
-        suggestions.append("Contact merchants with price increases to request a downgrade or discount.")
-    if dupes_df is not None and not dupes_df.empty:
-        suggestions.append("Dispute repeated/duplicate charges with your bank and watch account for refunds.")
+    # Recurring
+    add_section(
+        "Regular payments or subscriptions",
+        recurring_df,
+        "No repeating monthly or annual payments were found in your selected time window.",
+        widths=[1.6*inch, 1.0*inch, 0.8*inch, 1.0*inch, 1.0*inch, 2.0*inch],
+        wrap_cols=["merchant", "last_3_dates"]
+    )
 
+    # Price increases
+    add_section(
+        "Possible price increases",
+        price_inc_df,
+        "No clear price increases were found in your selected time window.",
+        widths=[2.0*inch, 1.0*inch, 1.0*inch, 1.0*inch, 1.3*inch],
+        wrap_cols=["merchant"]
+    )
+
+    # Duplicates
+    add_section(
+        "Possible repeated charges",
+        dupes_df.rename(columns={"examples": "charge_descriptions"}) if dupes_df is not None else dupes_df,
+        "No repeated or duplicate charges were found in your selected time window.",
+        widths=[1.5*inch, 1.5*inch, 0.8*inch, 0.6*inch, 1.1*inch, 2.1*inch],
+        wrap_cols=["merchant", "charge_descriptions", "date_window", "notes"]
+    )
+
+    # Quick Wins
     story.append(Paragraph("Quick Wins", styles["Heading2"]))
-    if suggestions:
-        for s in suggestions:
-            story.append(Paragraph(f"• {s}", styles["Normal"]))
-    else:
-        story.append(Paragraph("• No immediate issues detected.", styles["Normal"]))
+    bullets = []
+    if recurring_df is not None and not recurring_df.empty:
+        bullets.append("Review regular payments and cancel any you no longer use.")
+    if price_inc_df is not None and not price_inc_df.empty:
+        bullets.append("Contact merchants with price increases to request a downgrade or discount.")
+    if dupes_df is not None and not dupes_df.empty:
+        bullets.append("Dispute repeated/duplicate charges with your bank and monitor for refunds.")
+    if not bullets:
+        bullets = ["No immediate issues detected."]
+    for b in bullets:
+        story.append(Paragraph(f"• {b}", styles["Normal"]))
 
-    footer_text = Paragraph(
-        "Created with the Smart Solo Money™ Subscription & Expense Audit Tool.<br/>"
-        "Visit <a href='https://projectimproveme.com'>projectimproveme.com</a> for more tools.", styles["Normal"])
-
-    story.append(Spacer(1, 0.5 * inch))
-    story.append(footer_text)
-    
-    doc.build(story)
+    doc.build(story, onFirstPage=on_page, onLaterPages=on_page)
     pdf_bytes = buf.getvalue()
     buf.close()
     return pdf_bytes
